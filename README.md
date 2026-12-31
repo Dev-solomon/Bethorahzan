@@ -77,7 +77,8 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 - Docker deployment is supported with the included `Dockerfile` and `Procfile`.
 - Use **managed PostgreSQL** for production by setting `DATABASE_URL=postgresql+psycopg://...`; default SQLite is for local development and demos only.
 - Set `SECRET_KEY` to a secure random value, `FLASK_ENV=production`, and `COOKIE_SECURE=1`. Deploy only behind HTTPS and a trusted reverse proxy; set up database backup/restore procedures.
-- Run `flask --app app init-db` **once** before launching the first instance. SQLAlchemy's `create_all()` does **not** migrate existing tables; adopt Alembic/Flask-Migrate before later schema changes.
+- Run `flask --app app init-db` before launching the first instance and on release (as in the Heroku Procfile). The command also adds the optional Lulu ID column to existing product tables. SQLAlchemy's `create_all()` does **not** otherwise migrate existing tables; adopt Alembic/Flask-Migrate before later schema changes.
+- To list a Lulu book, go to Administration → Products → Add New, enter its Lulu Buy Button ID, and save. Lulu's product showcase provides the book details, price, and checkout on Books & Courses. Leave the ID empty for the existing Stripe product form. Lulu orders are handled externally and do not create Bethorahzan Stripe orders or digital-access entitlements.
 - Production app: `gunicorn -w 2 -b 0.0.0.0:8000 app:app`; check `/healthz`.
 - Static assets are served through Flask for a small initial deployment; consider a CDN/edge static host at scale.
 

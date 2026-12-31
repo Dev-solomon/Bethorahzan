@@ -399,3 +399,122 @@ def test_book_link_waits_for_admin_and_rejects_invalid_or_physical_access(client
     assert client.get(f'/library/{book_id}/open', follow_redirects=True).status_code == 200
     assert b'Your payment is confirmed' in client.get(f'/library/{unsafe_id}/open', follow_redirects=True).data
     assert client.get(f'/library/{physical_id}/open').status_code == 404
+
+
+def test_lulu_book_id_only_admin_flow_and_public_showcases(client, app, admin):
+    from models import Product, Purchase
+    authenticate(client, 'admin@example.com')
+    script = b'<script defer src="https://js.lulu.com/lulu-buy.js"></script>'
+    assert b'name="lulu_buy_button_id"' in client.get('/admin/products/new').data
+    assert script not in client.get('/shop').data
+
+    for button_id in ('abc-123', 'def_456'):
+        response = client.post('/admin/products/new', data={
+            'lulu_buy_button_id': button_id, 'active': 'on'
+        })
+        assert response.status_code == 302
+    with app.app_context():
+        first = Product.query.filter_by(lulu_buy_button_id='abc-123').one()
+        assert first.uses_lulu and first.kind == 'book'
+        product_id, slug = first.id, first.slug
+        db.session.add(Product(title='Ordinary Course', slug='ordinary-course',
+                               kind='course', description='Course details', price_cents=2500))
+        db.session.commit()
+
+    listing = client.get('/shop').data
+    assert listing.count(script) == 1
+    for button_id in ('abc-123', 'def_456'):
+        assert f'<lulu-buy-button buy-button-id="{button_id}" variant="product-showcase"></lulu-buy-button>'.encode() in listing
+    assert b'Ordinary Course' in listing and b'$25.00' in listing
+    assert script not in client.get('/shop?kind=course').data
+    assert b'abc-123' in client.get('/shop?kind=book').data
+
+    detail = client.get(f'/shop/{slug}').data
+    assert b'buy-button-id="abc-123"' in detail
+    assert script in detail and b'Purchase Securely' not in detail
+    assert b'Purchase Securely' in client.get('/shop/ordinary-course').data
+    response = client.post(f'/shop/{product_id}/checkout')
+    assert response.status_code == 303 and response.headers['Location'].endswith(f'/shop/{slug}')
+    with app.app_context():
+        assert Purchase.query.count() == 0
+
+    edit = client.get(f'/admin/products/{product_id}/edit').data
+    assert b'value="abc-123"' in edit
+    response = client.post(f'/admin/products/{product_id}/edit', data={
+        'lulu_buy_button_id': 'replacement-789', 'active': 'on'
+    })
+    assert response.status_code == 302
+    assert b'buy-button-id="replacement-789"' in client.get(f'/shop/{slug}').data
+    response = client.post(f'/admin/products/{product_id}/edit', data={
+        'lulu_buy_button_id': 'replacement-789'
+    })
+    assert response.status_code == 302
+    assert b'buy-button-id="replacement-789"' not in client.get('/shop').data
+
+
+def test_lulu_id_validation_and_preservation_of_local_metadata(client, app, admin):
+    from models import Product
+    authenticate(client, 'admin@example.com')
+    for invalid in ('<lulu-buy-button>', 'https://lulu.com/123', 'x' * 256):
+        response = client.post('/admin/products/new', data={
+            'lulu_buy_button_id': invalid, 'active': 'on'
+        })
+        assert b'Enter only the Lulu Buy Button ID' in response.data
+    with app.app_context():
+        assert Product.query.count() == 0
+    response = client.post('/admin/products/new', data={
+        'kind': 'course', 'lulu_buy_button_id': 'some-id', 'active': 'on'
+    })
+    assert b'Lulu checkout is available for books only' in response.data
+
+    response = client.post('/admin/products/new', data={
+        'kind': 'book', 'title': 'Existing digital book', 'description': 'Description',
+        'price': '20.00', 'fulfillment_type': 'digital', 'access_url': 'https://example.com/book.pdf',
+        'active': 'on'
+    })
+    assert response.status_code == 302
+    with app.app_context():
+        book = Product.query.one()
+        product_id, slug = book.id, book.slug
+        assert not book.uses_lulu
+    response = client.post(f'/admin/products/{product_id}/edit', data={
+        'lulu_buy_button_id': 'new-id', 'active': 'on'
+    })
+    assert response.status_code == 302
+    with app.app_context():
+        book = db.session.get(Product, product_id)
+        assert book.title == 'Existing digital book' and book.slug == slug
+        assert book.price_cents == 2000 and book.description == 'Description'
+        assert book.fulfillment_type == 'digital' and book.access_url == 'https://example.com/book.pdf'
+        assert book.uses_lulu
+
+    response = client.post(f'/admin/products/{product_id}/edit', data={
+        'kind': 'book', 'title': 'Existing digital book', 'description': 'Description',
+        'price': '20.00', 'fulfillment_type': 'digital', 'access_url': 'https://example.com/book.pdf',
+        'active': 'on', 'lulu_buy_button_id': ''
+    })
+    assert response.status_code == 302
+    with app.app_context():
+        assert not db.session.get(Product, product_id).uses_lulu
+    assert b'Purchase Securely' in client.get(f'/shop/{slug}').data
+
+
+def test_init_db_migrates_existing_product_table_without_losing_rows(app):
+    from sqlalchemy import inspect, text
+    from models import Product
+    with app.app_context():
+        db.session.add(Product(title='Existing book', slug='existing-book',
+                               kind='book', description='Old book', price_cents=1999))
+        db.session.commit()
+        db.session.remove()
+        with db.engine.begin() as connection:
+            connection.execute(text('ALTER TABLE product DROP COLUMN lulu_buy_button_id'))
+
+    runner = app.test_cli_runner()
+    for _ in range(2):
+        result = runner.invoke(args=['init-db'])
+        assert result.exit_code == 0, result.output
+    with app.app_context():
+        assert 'lulu_buy_button_id' in {c['name'] for c in inspect(db.engine).get_columns('product')}
+        book = Product.query.filter_by(slug='existing-book').one()
+        assert book.price_cents == 1999 and book.lulu_buy_button_id is None

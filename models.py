@@ -86,10 +86,15 @@ class Product(db.Model):
     price_cents = db.Column(db.Integer, nullable=False)
     image_url = db.Column(db.String(500), default='')
     access_url = db.Column(db.String(500), default='')
+    lulu_buy_button_id = db.Column(db.String(255), nullable=True)
     inventory = db.Column(db.Integer, nullable=True)  # None = unlimited
     active = db.Column(db.Boolean, default=True)
     featured = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=utcnow)
+
+    @property
+    def uses_lulu(self):
+        return self.kind == 'book' and bool(self.lulu_buy_button_id)
 
 class Purchase(db.Model):
     id = db.Column(db.Integer, primary_key=True)

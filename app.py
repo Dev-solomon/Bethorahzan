@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 from flask import Flask, render_template, redirect, url_for, request, flash, abort, current_app, Response
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect, CSRFError
-from sqlalchemy import func
+from sqlalchemy import func, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from models import db, utcnow, User, Event, Teaching, RSVP, Appointment, Product, Purchase, Cause, Donation, Job, JobApplication, Inquiry, StripeEvent
@@ -471,7 +471,10 @@ def register_routes(app):
     @login_required
     def buy_product(product_id):
         product=db.get_or_404(Product,product_id)
-        if not product.active or (product.inventory is not None and product.inventory<=0): abort(400)
+        if not product.active: abort(400)
+        if product.uses_lulu:
+            return redirect(url_for('product_detail',slug=product.slug),code=303)
+        if product.inventory is not None and product.inventory<=0: abort(400)
         if not require_stripe(): return redirect(url_for('product_detail',slug=product.slug))
         purchase=Purchase(user_id=current_user.id,product_id=product.id,amount_cents=product.price_cents)
         db.session.add(purchase);db.session.commit()
@@ -723,23 +726,44 @@ def register_routes(app):
                     if not record.title or not record.summary:raise ValueError('Title and summary are required.')
                     if record.youtube_url and not youtube_embed(record.youtube_url):raise ValueError('Enter a valid HTTPS YouTube watch or youtu.be URL.')
                 elif section=='products':
-                    record.title=form_value('title',220)
-                    record.slug=unique_slug(Product,record.title,record.id)
-                    record.kind=form_value('kind',30)
-                    record.fulfillment_type=form_value('fulfillment_type',20,'digital')
-                    if record.fulfillment_type not in ('digital','physical'):raise ValueError('Choose digital or physical delivery.')
-                    if record.kind not in ('book','course','merch'):raise ValueError('Unknown product category.')
-                    record.description=form_value('description',15000)
-                    record.price_cents=money_to_cents(request.form.get('price'),100,2_000_000)
-                    record.image_url=form_value('image_url',500)
-                    record.access_url=form_value('access_url',500)
-                    if record.access_url and not safe_resource_url(record.access_url):
-                        raise ValueError('Enter a valid HTTPS link to the digital book or course.')
-                    record.inventory=int(request.form['inventory']) if request.form.get('inventory') else None
-                    if record.inventory is not None and record.inventory<0:raise ValueError('Inventory must be nonnegative.')
+                    # The Lulu widget owns its book's public catalog information and checkout.
+                    # Keep old local metadata intact so historical Stripe orders remain accessible.
+                    lulu_id=request.form.get('lulu_buy_button_id','').strip()
+                    if lulu_id and not re.fullmatch(r'[A-Za-z0-9_-]{1,255}',lulu_id):
+                        raise ValueError('Enter only the Lulu Buy Button ID, not the embed code or URL.')
+                    if lulu_id:
+                        if form_value('kind',30,record.kind or 'book') != 'book' or (record.id and record.kind != 'book'):
+                            raise ValueError('Lulu checkout is available for books only.')
+                        old_label=f'Lulu book · {record.lulu_buy_button_id}'[:220]
+                        if not record.title or record.title == old_label:
+                            record.title=f'Lulu book · {lulu_id}'[:220]
+                        if not record.slug:
+                            record.slug=unique_slug(Product,f'lulu-{lulu_id}',record.id)
+                        record.kind='book'
+                        record.fulfillment_type=record.fulfillment_type or 'physical'
+                        record.description=record.description or ''
+                        if record.price_cents is None:
+                            record.price_cents=0  # Internal placeholder; Lulu controls actual pricing.
+                        record.lulu_buy_button_id=lulu_id
+                    else:
+                        record.title=form_value('title',220)
+                        record.slug=unique_slug(Product,record.title,record.id)
+                        record.kind=form_value('kind',30)
+                        record.fulfillment_type=form_value('fulfillment_type',20,'digital')
+                        if record.fulfillment_type not in ('digital','physical'):raise ValueError('Choose digital or physical delivery.')
+                        if record.kind not in ('book','course','merch'):raise ValueError('Unknown product category.')
+                        record.description=form_value('description',15000)
+                        record.price_cents=money_to_cents(request.form.get('price'),100,2_000_000)
+                        record.image_url=form_value('image_url',500)
+                        record.access_url=form_value('access_url',500)
+                        if record.access_url and not safe_resource_url(record.access_url):
+                            raise ValueError('Enter a valid HTTPS link to the digital book or course.')
+                        record.inventory=int(request.form['inventory']) if request.form.get('inventory') else None
+                        if record.inventory is not None and record.inventory<0:raise ValueError('Inventory must be nonnegative.')
+                        if not record.title or not record.description:raise ValueError('Title and description are required.')
+                        record.lulu_buy_button_id=None
                     record.active=bool(request.form.get('active'))
                     record.featured=bool(request.form.get('featured'))
-                    if not record.title or not record.description:raise ValueError('Title and description are required.')
                 elif section=='causes':
                     record.name=form_value('name',120)
                     record.slug=unique_slug(Cause,record.name,record.id)
@@ -869,6 +893,12 @@ def register_cli(app):
     @app.cli.command('init-db')
     def init_db():
         db.create_all()
+        # create_all does not modify existing tables. Heroku release runs init-db,
+        # so add the optional column once without changing existing products/orders.
+        with db.engine.begin() as connection:
+            columns = {column['name'] for column in inspect(connection).get_columns('product')}
+            if 'lulu_buy_button_id' not in columns:
+                connection.execute(text('ALTER TABLE product ADD COLUMN lulu_buy_button_id VARCHAR(255)'))
         # Heroku invokes this during release. Provide default giving categories
         # only when none exist; never override administrative edits or removals.
         if db.session.query(Cause.id).first() is None:
